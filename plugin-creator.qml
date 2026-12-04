@@ -13,7 +13,7 @@ MuseScore {
 
     title: "Plugin Creator"
     description: "Live QML editor with syntax-aware code editing, find & replace, external file tracking, runner, detachable floating preview window, multi-breakpoint step-in/over/out debugger/REPL with local scope inspection, console, and Gemini AI assistant for MuseScore 4 plugins."
-    version: "1.14.2"
+    version: "1.14.4"
     pluginType: "dialog"
     thumbnailName: "thumbnail.png"
     requiresScore: false
@@ -48,6 +48,7 @@ MuseScore {
     property string highlightedHtml: ""
     property real highlightOverlayY: 0
     property var highlightedLineCache: []
+    property var rawLineCache: []
     property int lastKnownLineCount: 0
     property string currentFilePath: ""
     property var pendingSave: null
@@ -939,6 +940,7 @@ MuseScore {
         for (var i = 0; i < lines.length; ++i) {
             cache[i] = highlightQmlJs(lines[i])
         }
+        rawLineCache = lines
         highlightedLineCache = cache
         lastKnownLineCount = lines.length
         updateVisibleHighlightSlice()
@@ -947,12 +949,13 @@ MuseScore {
     function updateHighlightIncremental() {
         var t = editor.text
         var lines = t.split("\n")
-        if (lines.length !== highlightedLineCache.length || t.indexOf("/*") !== -1) {
+        if (lines.length !== highlightedLineCache.length || lines.length !== rawLineCache.length || t.indexOf("/*") !== -1) {
             if (lines.length <= 400) {
                 refreshSyntaxHighlight()
             } else {
                 var curIdx = lineNumberAtOffset(t, editor.cursorPosition) - 1
                 if (curIdx >= 0 && curIdx < lines.length && curIdx < highlightedLineCache.length) {
+                    rawLineCache[curIdx] = lines[curIdx]
                     highlightedLineCache[curIdx] = highlightQmlJs(lines[curIdx])
                     updateVisibleHighlightSlice()
                 }
@@ -961,10 +964,16 @@ MuseScore {
             return
         }
 
-        // Single-line edit: re-tokenize ONLY the edited line and render only visible slice
-        var lineIdx = lineNumberAtOffset(t, editor.cursorPosition) - 1
-        if (lineIdx >= 0 && lineIdx < lines.length) {
-            highlightedLineCache[lineIdx] = highlightQmlJs(lines[lineIdx])
+        // Re-tokenize every line whose text changed (handles typing, Tab, Ctrl+/, Replace, and Ctrl+Z/Ctrl+Y Undo/Redo)
+        var anyChanged = false
+        for (var i = 0; i < lines.length; ++i) {
+            if (rawLineCache[i] !== lines[i]) {
+                rawLineCache[i] = lines[i]
+                highlightedLineCache[i] = highlightQmlJs(lines[i])
+                anyChanged = true
+            }
+        }
+        if (anyChanged) {
             updateVisibleHighlightSlice()
         }
     }
@@ -975,6 +984,12 @@ MuseScore {
 
     function atomicReplaceSpan(spanStart, spanEnd, replacement) {
         if (spanStart === spanEnd && replacement.length === 0) return
+
+        // Pure deletion is already a single atomic undo step in QQuickTextEdit—no clipboard needed!
+        if (replacement.length === 0) {
+            editor.remove(spanStart, spanEnd)
+            return
+        }
 
         // Save user's current clipboard via hidden atomicHelper
         atomicHelper.text = ""
@@ -2579,6 +2594,96 @@ MuseScore {
             }
         }
 
+        function parseSwitchClauses(srcText, bodyStart, bodyEnd, bLine) {
+            var clauses = []
+            var p = bodyStart
+            var curClause = null
+            var curBodyStart = -1
+
+            function flushClause(endPos) {
+                if (!curClause) return
+                var slice = srcText.substring(curBodyStart, endPos)
+                var sliceBaseLine = bLine + lineNumberAtOffset(srcText, curBodyStart) - 1
+                curClause.nodes = parseBlockToNodes(slice, sliceBaseLine)
+                clauses.push(curClause)
+                curClause = null
+            }
+
+            while (p < bodyEnd) {
+                p = skipWsAndComments(p)
+                if (p >= bodyEnd) break
+
+                var cLine = bLine + lineNumberAtOffset(srcText, p) - 1
+                var sub = srcText.substring(p, bodyEnd)
+                var caseM = sub.match(/^case\b/)
+                var defM = !caseM ? sub.match(/^default\s*:/) : null
+
+                if (caseM) {
+                    flushClause(p)
+                    var exprStart = p + 4
+                    var scan = exprStart
+                    var d = 0
+                    var q = ""
+                    while (scan < bodyEnd) {
+                        var ch = srcText[scan]
+                        if (q !== "") {
+                            if (ch === "\\") scan++
+                            else if (ch === q) q = ""
+                        } else if (ch === '"' || ch === "'") {
+                            q = ch
+                        } else if (ch === "(" || ch === "[" || ch === "{") {
+                            d++
+                        } else if (ch === ")" || ch === "]" || ch === "}") {
+                            d--
+                        } else if (d === 0 && ch === ":") {
+                            break
+                        }
+                        scan++
+                    }
+                    var testExpr = srcText.substring(exprStart, scan).trim()
+                    curClause = { isDefault: false, test: testExpr, line: cLine, nodes: [] }
+                    curBodyStart = scan + 1
+                    p = scan + 1
+                    continue
+                }
+
+                if (defM) {
+                    flushClause(p)
+                    curClause = { isDefault: true, test: "", line: cLine, nodes: [] }
+                    curBodyStart = p + defM[0].length
+                    p = curBodyStart
+                    continue
+                }
+
+                var ch2 = srcText[p]
+                var nc2 = (p + 1 < bodyEnd) ? srcText[p + 1] : ""
+                if (ch2 === '"' || ch2 === "'") {
+                    p++
+                    while (p < bodyEnd && srcText[p] !== ch2) {
+                        if (srcText[p] === "\\") p++
+                        p++
+                    }
+                    p++
+                } else if (ch2 === "/" && nc2 === "/") {
+                    p += 2
+                    while (p < bodyEnd && srcText[p] !== "\n") p++
+                } else if (ch2 === "/" && nc2 === "*") {
+                    p += 2
+                    while (p + 1 < bodyEnd && !(srcText[p] === "*" && srcText[p + 1] === "/")) p++
+                    p += 2
+                } else if (ch2 === "{" || ch2 === "(" || ch2 === "[") {
+                    var closeCh = (ch2 === "{") ? "}" : ((ch2 === "(") ? ")" : "]")
+                    var matchEnd = findMatchingDelim(srcText, p, ch2, closeCh)
+                    p = (matchEnd !== -1 && matchEnd < bodyEnd) ? (matchEnd + 1) : (p + 1)
+                } else {
+                    p++
+                }
+            }
+
+            flushClause(bodyEnd)
+            return clauses
+        }
+
         while (i < n) {
             i = skipWsAndComments(i)
             if (i >= n) break
@@ -2622,6 +2727,25 @@ MuseScore {
                     i = bodyRes.nextPos
                     nodes.push({ type: "while", cond: wCond, line: curLine, bodyNodes: bodyRes.nodes })
                     continue
+                }
+            }
+
+            var switchM = rest.match(/^switch\s*\(/)
+            if (switchM) {
+                var sOpenP = i + switchM[0].length - 1
+                var sCloseP = findMatchingDelim(blockSrc, sOpenP, "(", ")")
+                if (sCloseP !== -1) {
+                    var sExpr = blockSrc.substring(sOpenP + 1, sCloseP)
+                    var sBodyPos = skipWsAndComments(sCloseP + 1)
+                    if (sBodyPos < n && blockSrc[sBodyPos] === "{") {
+                        var sCloseB = findMatchingDelim(blockSrc, sBodyPos, "{", "}")
+                        if (sCloseB !== -1) {
+                            var clauses = parseSwitchClauses(blockSrc, sBodyPos + 1, sCloseB, baseLine)
+                            i = sCloseB + 1
+                            nodes.push({ type: "switch", expr: sExpr, line: curLine, clauses: clauses })
+                            continue
+                        }
+                    }
                 }
             }
 
@@ -2756,6 +2880,45 @@ MuseScore {
             }
         }
 
+        function stripJsComments(s) {
+            var out = ""
+            var i = 0
+            var n = s.length
+            var inStr = ""
+            while (i < n) {
+                var ch = s[i]
+                var nc = (i + 1 < n) ? s[i + 1] : ""
+                if (inStr !== "") {
+                    out += ch
+                    if (ch === "\\") {
+                        if (i + 1 < n) {
+                            out += nc
+                            i += 2
+                            continue
+                        }
+                    } else if (ch === inStr) {
+                        inStr = ""
+                    }
+                    i++
+                } else if (ch === '"' || ch === "'") {
+                    inStr = ch
+                    out += ch
+                    i++
+                } else if (ch === "/" && nc === "/") {
+                    i += 2
+                    while (i < n && s[i] !== "\n") i++
+                } else if (ch === "/" && nc === "*") {
+                    i += 2
+                    while (i + 1 < n && !(s[i] === "*" && s[i + 1] === "/")) i++
+                    i += 2
+                } else {
+                    out += ch
+                    i++
+                }
+            }
+            return out
+        }
+
         var sharedVars = {}
         function hoistVars(code) {
             return code.replace(/\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g, function(_, vName) {
@@ -2783,7 +2946,8 @@ MuseScore {
         function compileNode(node, nextPc, breakPc, continuePc) {
             if (node.type === "stmt") {
                 var stId = allocState(node.line)
-                var c = hoistVars(node.code).trim()
+                var withoutComments = stripJsComments(node.code)
+                var c = hoistVars(withoutComments).trim()
                 if (/^return\b/.test(c)) {
                     var retExpr = c.replace(/^return\b/, "").replace(/;$/, "").trim()
                     states[stId].code = (retExpr ? ("this.retVal = (" + retExpr + "); ") : "") + "this.pc = -1; return;"
@@ -2812,15 +2976,43 @@ MuseScore {
                 var elsePc = (node.elseNodes && node.elseNodes.length > 0)
                            ? compileList(node.elseNodes, nextPc, breakPc, continuePc)
                            : nextPc
-                states[branchId].code = "this.pc = (" + node.cond + ") ? " + thenPc + " : " + elsePc + ";"
+                states[branchId].code = "this.pc = (" + stripJsComments(node.cond) + ") ? " + thenPc + " : " + elsePc + ";"
                 return branchId
             }
 
             if (node.type === "while") {
                 var condId = allocState(node.line)
                 var bodyPc = compileList(node.bodyNodes, condId, nextPc, condId)
-                states[condId].code = "this.pc = (" + node.cond + ") ? " + bodyPc + " : " + nextPc + ";"
+                states[condId].code = "this.pc = (" + stripJsComments(node.cond) + ") ? " + bodyPc + " : " + nextPc + ";"
                 return condId
+            }
+
+            if (node.type === "switch") {
+                var clauses = node.clauses || []
+                if (clauses.length === 0) return nextPc
+
+                var dispatchId = allocState(node.line)
+                var nextClauseEntry = nextPc
+                var clauseEntries = new Array(clauses.length)
+
+                for (var cIdx = clauses.length - 1; cIdx >= 0; --cIdx) {
+                    clauseEntries[cIdx] = compileList(clauses[cIdx].nodes, nextClauseEntry, nextPc, continuePc)
+                    nextClauseEntry = clauseEntries[cIdx]
+                }
+
+                var tmpSwitchVal = "__sw_" + dispatchId
+                var branches = []
+                var defaultTarget = nextPc
+                for (var k = 0; k < clauses.length; ++k) {
+                    if (clauses[k].isDefault) {
+                        defaultTarget = clauseEntries[k]
+                    } else {
+                        branches.push("(" + tmpSwitchVal + " === (" + stripJsComments(clauses[k].test) + ")) ? " + clauseEntries[k])
+                    }
+                }
+                branches.push(String(defaultTarget))
+                states[dispatchId].code = "var " + tmpSwitchVal + " = (" + stripJsComments(node.expr) + "); this.pc = " + branches.join(" : ") + ";"
+                return dispatchId
             }
 
             if (node.type === "for") {
@@ -2830,13 +3022,13 @@ MuseScore {
                 var fBodyPc = compileList(node.bodyNodes, updId, nextPc, updId)
 
                 if (node.update) {
-                    var uCode = hoistVars(node.update)
+                    var uCode = hoistVars(stripJsComments(node.update))
                     if (!uCode.endsWith(";")) uCode += ";"
                     states[updId].code = uCode + " this.pc = " + fCondId + ";"
                 }
-                states[fCondId].code = "this.pc = (" + node.cond + ") ? " + fBodyPc + " : " + nextPc + ";"
+                states[fCondId].code = "this.pc = (" + stripJsComments(node.cond) + ") ? " + fBodyPc + " : " + nextPc + ";"
                 if (initId !== -1) {
-                    var iCode = hoistVars(node.init)
+                    var iCode = hoistVars(stripJsComments(node.init))
                     if (!iCode.endsWith(";")) iCode += ";"
                     states[initId].code = iCode + " this.pc = " + fCondId + ";"
                     return initId
@@ -2932,7 +3124,7 @@ MuseScore {
     function executeRunCode() {
         var instrumentedCode = instrumentBreakpointHandlers(editor.text, breakpointLines)
             .replace(/\bconsole\.(log|warn|error)\s*\(/g, "sandboxConsole.$1(")
-            .replace(/\b(?:root\.)?quit\s*\(\s*\)/g, "root.sandboxQuit()")
+            .replace(/\b(?:(?:root|Qt)\.)?quit\s*\(\s*\)/g, "root.sandboxQuit()")
 
         try {
             var baseUrl = currentFilePath ? ("file:///" + currentFilePath.replace(/^\//, "")) : "file:///sandbox.qml"
