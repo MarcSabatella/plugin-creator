@@ -13,7 +13,7 @@ MuseScore {
 
     title: "Plugin Creator"
     description: "Live QML editor with syntax-aware code editing, find & replace, external file tracking, runner, detachable floating preview window, multi-breakpoint step-in/over/out debugger/REPL with local scope inspection, console, and Gemini AI assistant for MuseScore 4 plugins."
-    version: "1.14.4"
+    version: "1.14.5"
     pluginType: "dialog"
     thumbnailName: "thumbnail.png"
     requiresScore: false
@@ -677,7 +677,7 @@ MuseScore {
     // ------------------------------------------------------------------
 
     function normalizeLoadedText(raw) {
-        return String(raw || "").replace(/\r\n/g, "\n").replace(/\n+$/, "")
+        return String(raw || "").replace(/\r\n/g, "\n").replace(/\t/g, "    ").replace(/\n+$/, "")
     }
 
     function syncDiskModTime(path) {
@@ -933,12 +933,76 @@ MuseScore {
         highlightedHtml = cache.slice(firstVis, lastVis + 1).join("<br/>")
     }
 
+    function highlightLineWithState(lineStr, startInBlockComment) {
+        if (!startInBlockComment && lineStr.indexOf("/*") === -1) {
+            return { html: highlightQmlJs(lineStr), inBlockComment: false }
+        }
+
+        var out = []
+        var i = 0
+        var n = lineStr.length
+        var inComment = startInBlockComment
+
+        function esc(s) {
+            return s.replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/ /g, "&nbsp;")
+        }
+
+        function span(colorHex, rawText) {
+            return '<span style="color:' + colorHex + ';">' + esc(rawText) + '</span>'
+        }
+
+        while (i < n) {
+            if (inComment) {
+                var closeIdx = lineStr.indexOf("*/", i)
+                if (closeIdx === -1) {
+                    out.push(span("#008000", lineStr.substring(i)))
+                    i = n
+                } else {
+                    out.push(span("#008000", lineStr.substring(i, closeIdx + 2)))
+                    i = closeIdx + 2
+                    inComment = false
+                }
+            } else {
+                var openIdx = lineStr.indexOf("/*", i)
+                if (openIdx === -1) {
+                    out.push(highlightQmlJs(lineStr.substring(i)))
+                    i = n
+                } else {
+                    if (openIdx > i) {
+                        out.push(highlightQmlJs(lineStr.substring(i, openIdx)))
+                    }
+                    var sameLineClose = lineStr.indexOf("*/", openIdx + 2)
+                    if (sameLineClose === -1) {
+                        out.push(span("#008000", lineStr.substring(openIdx)))
+                        i = n
+                        inComment = true
+                    } else {
+                        out.push(span("#008000", lineStr.substring(openIdx, sameLineClose + 2)))
+                        i = sameLineClose + 2
+                    }
+                }
+            }
+        }
+
+        return {
+            html: '<span style="color:#111111;">' + out.join("") + '</span>',
+            inBlockComment: inComment
+        }
+    }
+
+
     function refreshSyntaxHighlight() {
         highlightTimer.stop()
         var lines = editor.text.split("\n")
         var cache = new Array(lines.length)
+        var inBlock = false
         for (var i = 0; i < lines.length; ++i) {
-            cache[i] = highlightQmlJs(lines[i])
+            var res = highlightLineWithState(lines[i], inBlock)
+            cache[i] = res.html
+            inBlock = res.inBlockComment
         }
         rawLineCache = lines
         highlightedLineCache = cache
@@ -949,8 +1013,10 @@ MuseScore {
     function updateHighlightIncremental() {
         var t = editor.text
         var lines = t.split("\n")
-        if (lines.length !== highlightedLineCache.length || lines.length !== rawLineCache.length || t.indexOf("/*") !== -1) {
-            if (lines.length <= 400) {
+        var hasBlockDelimiter = (t.indexOf("/*") !== -1 || t.indexOf("*/") !== -1)
+
+        if (lines.length !== highlightedLineCache.length || lines.length !== rawLineCache.length || hasBlockDelimiter) {
+            if (lines.length <= 400 || hasBlockDelimiter) {
                 refreshSyntaxHighlight()
             } else {
                 var curIdx = lineNumberAtOffset(t, editor.cursorPosition) - 1
@@ -3975,6 +4041,20 @@ MuseScore {
                                         event.accepted = true
                                     } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Slash) {
                                         if (!editor.readOnly) root.toggleLineComment()
+                                        event.accepted = true
+                                    } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
+                                        if (!editor.readOnly) {
+                                            atomicHelper.text = ""
+                                            atomicHelper.selectAll()
+                                            atomicHelper.paste()
+                                            var cleanedPaste = atomicHelper.text.replace(/\r\n/g, "\n").replace(/\t/g, "    ")
+                                            atomicHelper.text = ""
+                                            var pStart = editor.selectionStart
+                                            var pEnd = editor.selectionEnd
+                                            root.replaceEditorRange(pStart, pEnd, cleanedPaste,
+                                                                    pStart + cleanedPaste.length,
+                                                                    pStart + cleanedPaste.length)
+                                        }
                                         event.accepted = true
                                     } else if (event.key === Qt.Key_Tab) {
                                         if (!editor.readOnly) root.handleEditorTab(event.modifiers & Qt.ShiftModifier)
