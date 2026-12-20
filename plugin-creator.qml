@@ -13,7 +13,7 @@ MuseScore {
 
     title: "Plugin Creator"
     description: "Live QML editor with syntax-aware code editing, find & replace, external file tracking, runner, detachable floating preview window, multi-breakpoint step-in/over/out debugger/REPL with local scope inspection, console, and Gemini AI assistant for MuseScore 4 plugins."
-    version: "1.14.5"
+    version: "1.14.7"
     pluginType: "dialog"
     thumbnailName: "thumbnail.png"
     requiresScore: false
@@ -33,6 +33,7 @@ MuseScore {
     property bool isClosing: false
     property var activeInstance: null
     property var activeMachine: null
+    property var activeTempJsFiles: []
     property var machineStack: []
     property bool isStepping: false
     property string stepMode: "none"         // "none" | "over" | "into" | "out" | "continue"
@@ -634,6 +635,7 @@ MuseScore {
 
     Component.onDestruction: {
         root.isClosing = true
+        cleanupTempJsFiles()
         parkAnim.stop()
         resizeTimer.stop()
         externalFileWatchTimer.stop()
@@ -2517,6 +2519,66 @@ MuseScore {
         runUntilStopCondition("continue", -1)
     }
 
+    // Heuristic: returns true if a '/' at index i (not '//' or '/*') begins a JS regex literal
+    // rather than a division operator.
+    function isRegexStart(src, slashIdx) {
+        var j = slashIdx - 1
+        while (j >= 0 && /\s/.test(src[j])) j--
+        if (j < 0) return true
+
+        var prev = src[j]
+        // After these characters, '/' starts a regex literal
+        if ("(=,:;!&|?{[~^+-*%<>".indexOf(prev) !== -1) return true
+
+        // Check if the previous token is a keyword that can precede a regex literal
+        if (/[A-Za-z_$]/.test(prev)) {
+            var wordEnd = j + 1
+            while (j >= 0 && /[A-Za-z0-9_$]/.test(src[j])) j--
+            var word = src.substring(j + 1, wordEnd)
+            var regexKeywords = {
+                "return": true, "throw": true, "case": true, "default": true,
+                "delete": true, "void": true, "typeof": true, "in": true,
+                "of": true, "instanceof": true, "new": true, "else": true,
+                "do": true, "yield": true, "await": true
+            }
+            if (regexKeywords[word]) return true
+        }
+
+        return false
+    }
+
+    // Given slashIdx pointing at the opening '/' of a regex literal, returns the index
+    // immediately after the closing '/' and any trailing regex flags (e.g., /abc/gim).
+    function skipRegexLiteral(src, slashIdx) {
+        var i = slashIdx + 1
+        var n = src.length
+        var inCharClass = false
+
+        while (i < n) {
+            var ch = src[i]
+            if (ch === "\n") {
+                // Unterminated regex literal on this line
+                return i
+            }
+            if (ch === "\\") {
+                i += 2
+                continue
+            }
+            if (inCharClass) {
+                if (ch === "]") inCharClass = false
+            } else {
+                if (ch === "[") inCharClass = true
+                else if (ch === "/") {
+                    i++
+                    while (i < n && /[a-zA-Z]/.test(src[i])) i++
+                    return i
+                }
+            }
+            i++
+        }
+        return n
+    }
+
     function findMatchingDelim(src, openIdx, openCh, closeCh) {
         var depth = 1
         var i = openIdx + 1
@@ -2548,6 +2610,9 @@ MuseScore {
                 } else if (ch === "/" && nextCh === "*") {
                     inBlockComment = true
                     i++
+                } else if (ch === "/" && isRegexStart(src, i)) {
+                    i = skipRegexLiteral(src, i)
+                    continue
                 } else if (ch === '"' || ch === "'") {
                     inStr = ch
                 } else if (ch === openCh) {
@@ -2977,6 +3042,10 @@ MuseScore {
                     i += 2
                     while (i + 1 < n && !(s[i] === "*" && s[i + 1] === "/")) i++
                     i += 2
+                } else if (ch === "/" && isRegexStart(s, i)) {
+                    var reEnd = skipRegexLiteral(s, i)
+                    out += s.substring(i, reEnd)
+                    i = reEnd
                 } else {
                     out += ch
                     i++
@@ -3155,25 +3224,77 @@ MuseScore {
     function instrumentBreakpointHandlers(src, bpLines) {
         if (!bpLines || bpLines.length === 0) return src
 
-        var pattern = /\b(?:(on[A-Z][A-Za-z0-9_]*)\s*:\s*\{|function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{)/g
-        var match
+        var handlerRe = /^(?:(on[A-Z][A-Za-z0-9_]*)\s*:\s*\{|function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{)/
         var out = ""
         var lastIdx = 0
+        var i = 0
+        var n = src.length
 
-        while ((match = pattern.exec(src)) !== null) {
-            var isSignal = !!match[1]
-            var targetName = isSignal ? match[1] : match[2]
-            var fnParams = isSignal ? "" : match[3]
-            var openBraceIdx = pattern.lastIndex - 1
-            var closeBraceIdx = findMatchingBrace(src, openBraceIdx)
-            if (closeBraceIdx === -1) break
+        while (i < n) {
+            var ch = src[i]
+            var nextCh = (i + 1 < n) ? src[i + 1] : ""
 
-            var replacement = compileBlockToMachineCode(src, match.index, openBraceIdx, closeBraceIdx, isSignal, targetName, fnParams, 0)
-            if (replacement) {
-                out += src.substring(lastIdx, match.index) + replacement
-                lastIdx = closeBraceIdx + 1
+            // Skip line comments
+            if (ch === "/" && nextCh === "/") {
+                i += 2
+                while (i < n && src[i] !== "\n") i++
+                continue
             }
-            pattern.lastIndex = closeBraceIdx + 1
+            // Skip block comments
+            if (ch === "/" && nextCh === "*") {
+                i += 2
+                while (i + 1 < n && !(src[i] === "*" && src[i + 1] === "/")) i++
+                i += 2
+                continue
+            }
+            // Skip regex literals
+            if (ch === "/" && isRegexStart(src, i)) {
+                i = skipRegexLiteral(src, i)
+                continue
+            }
+            // Skip string literals
+            if (ch === '"' || ch === "'") {
+                var quote = ch
+                i++
+                while (i < n) {
+                    if (src[i] === "\\") {
+                        i += 2
+                        continue
+                    }
+                    if (src[i] === quote) {
+                        i++
+                        break
+                    }
+                    i++
+                }
+                continue
+            }
+
+            // Only attempt a handler match at a word boundary
+            var prevCh = (i > 0) ? src[i - 1] : ""
+            if ((ch === "o" || ch === "f") && !/[A-Za-z0-9_$]/.test(prevCh)) {
+                var match = handlerRe.exec(src.substring(i))
+                if (match) {
+                    var isSignal = !!match[1]
+                    var targetName = isSignal ? match[1] : match[2]
+                    var fnParams = isSignal ? "" : match[3]
+                    var openBraceIdx = i + match[0].length - 1
+                    var closeBraceIdx = findMatchingBrace(src, openBraceIdx)
+                    if (closeBraceIdx === -1) break
+
+                    var replacement = compileBlockToMachineCode(src, i, openBraceIdx, closeBraceIdx, isSignal, targetName, fnParams, 0)
+                    if (replacement) {
+                        out += src.substring(lastIdx, i) + replacement
+                        lastIdx = closeBraceIdx + 1
+                        i = closeBraceIdx + 1
+                        continue
+                    }
+                    i = closeBraceIdx + 1
+                    continue
+                }
+            }
+
+            i++
         }
 
         out += src.substring(lastIdx)
@@ -3186,11 +3307,52 @@ MuseScore {
         logMessage("INFO", "Compiling and running" + (popOutPreview ? " in floating window..." : "..."), "#b5cea8")
         runDelayTimer.restart()
     }
+    
+function cleanupTempJsFiles() {
+    for (var i = 0; i < activeTempJsFiles.length; ++i) {
+        fio.source = activeTempJsFiles[i]
+        if (fio.exists()) fio.remove()
+    }
+    activeTempJsFiles = []
+}
+
+function cacheBustJsImports(qmlSrc, baseFilePath) {
+    if (!baseFilePath) return qmlSrc
+    var baseDir = baseFilePath.substring(0, baseFilePath.lastIndexOf("/"))
+    var tmpDir = fio.tempPath().replace(/\\/g, "/")
+    var ts = Date.now()
+    var counter = 0
+    var created = []
+
+    var importRe = /^([ \t]*import\s+)(["'])([^"']+\.js)\2(\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)/gm
+    var rewritten = qmlSrc.replace(importRe, function(full, prefix, quote, relPath, aliasPart) {
+        // Skip absolute URLs (qrc://, http://, etc.)
+        if (/^[a-zA-Z]+:\/\//.test(relPath)) return full
+
+        var cleanRel = relPath.replace(/^\.\//, "")
+        var absPath = baseDir + "/" + cleanRel
+        var jsContent = readTextFile(absPath)
+        if (jsContent === null) return full
+
+        var baseName = cleanRel.split("/").pop()
+        var tmpPath = tmpDir + "/pc_js_" + ts + "_" + (counter++) + "_" + baseName
+        fio.source = tmpPath
+        if (!fio.write(jsContent)) return full
+
+        created.push(tmpPath)
+        return prefix + quote + "file:///" + tmpPath.replace(/^\//, "") + quote + aliasPart
+    })
+
+    activeTempJsFiles = created
+    return rewritten
+}
 
     function executeRunCode() {
-        var instrumentedCode = instrumentBreakpointHandlers(editor.text, breakpointLines)
-            .replace(/\bconsole\.(log|warn|error)\s*\(/g, "sandboxConsole.$1(")
-            .replace(/\b(?:(?:root|Qt)\.)?quit\s*\(\s*\)/g, "root.sandboxQuit()")
+cleanupTempJsFiles()
+var instrumentedCode = instrumentBreakpointHandlers(editor.text, breakpointLines)
+    .replace(/\bconsole\.(log|warn|error)\s*\(/g, "sandboxConsole.$1(")
+    .replace(/\b(?:(?:root|Qt)\.)?quit\s*\(\s*\)/g, "root.sandboxQuit()")
+instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
 
         try {
             var baseUrl = currentFilePath ? ("file:///" + currentFilePath.replace(/^\//, "")) : "file:///sandbox.qml"
