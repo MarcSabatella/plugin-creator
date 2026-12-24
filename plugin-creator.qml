@@ -46,6 +46,7 @@ MuseScore {
     property int debugActiveLine: -1         // 1-based line number currently paused on (-1 = none)
     property rect debugActiveRect: Qt.rect(0, 0, 0, 0)
     property var braceMatchRects: []         // Array of { rect: rect, matched: bool }
+    property var findMatchRects: []          // Array of rects for the active Find match (multi-line safe)
     property string highlightedHtml: ""
     property real highlightOverlayY: 0
     property var highlightedLineCache: []
@@ -59,6 +60,16 @@ MuseScore {
     property bool externalChangePending: false
     property string pendingDiscardAction: ""   // "close" | "open" | "new"
     property bool showFindBar: false
+    onShowFindBarChanged: {
+        if (!showFindBar) {
+            if (currentMatchStart >= 0 && currentMatchEnd > currentMatchStart && currentMatchEnd <= editor.text.length) {
+                editor.select(currentMatchStart, currentMatchEnd)
+            }
+            currentMatchStart = -1
+            currentMatchEnd = -1
+            findMatchRects = []
+        }
+    }
     property int currentMatchStart: -1
     property int currentMatchEnd: -1
     property bool showAiBar: false
@@ -1432,6 +1443,34 @@ MuseScore {
         }
     }
 
+    function updateFindMatchRects(overrideStart, overrideEnd) {
+        var mStart = (overrideStart !== undefined) ? overrideStart : currentMatchStart
+        var mEnd = (overrideEnd !== undefined) ? overrideEnd : currentMatchEnd
+        var t = editor.text
+        if (!showFindBar || mStart < 0 || mEnd <= mStart || mEnd > t.length) {
+            findMatchRects = []
+            return
+        }
+
+        var rects = []
+        var lineStart = mStart
+        while (lineStart < mEnd) {
+            var nl = t.indexOf("\n", lineStart)
+            var segEnd = (nl !== -1 && nl < mEnd) ? nl : mEnd
+            if (segEnd > lineStart) {
+                var r1 = editor.positionToRectangle(lineStart)
+                var r2 = editor.positionToRectangle(segEnd)
+                var w = Math.max(6, r2.x - r1.x)
+                if (r1.height > 0) {
+                    rects.push({ x: r1.x, y: r1.y, width: w, height: r1.height })
+                }
+            }
+            if (nl === -1 || nl >= mEnd) break
+            lineStart = nl + 1
+        }
+        findMatchRects = rects
+    }
+
     // ------------------------------------------------------------------
     //  Multi-Breakpoint & Line Geometry Helpers
     // ------------------------------------------------------------------
@@ -1484,6 +1523,7 @@ MuseScore {
         }
 
         updateBraceMatches()
+        updateFindMatchRects()
     }
 
     function toggleBreakpointAtCursor() {
@@ -1892,17 +1932,19 @@ MuseScore {
         }
 
         if (idx !== -1) {
-            currentMatchStart = idx
-            currentMatchEnd = idx + query.length
             if (!keepBarFocus) {
                 editor.forceActiveFocus()
             }
             editor.select(idx, idx + query.length)
             scrollEditorToRect(editor.positionToRectangle(idx))
+            currentMatchStart = idx
+            currentMatchEnd = idx + query.length
+            updateFindMatchRects(idx, idx + query.length)
             return true
         } else {
             currentMatchStart = -1
             currentMatchEnd = -1
+            updateFindMatchRects()
             logMessage("INFO", "Find: '" + query + "' not found.", "#dcdcaa")
             return false
         }
@@ -4068,6 +4110,21 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                 }
                             }
 
+                            // High-Contrast Active Find Match Highlight
+                            Repeater {
+                                model: root.findMatchRects
+                                Rectangle {
+                                    x: modelData.x - 1
+                                    y: modelData.y
+                                    width: modelData.width + 2
+                                    height: modelData.height
+                                    radius: 2
+                                    color: "#f7d098"
+                                    border.color: "#c99a5b"
+                                    border.width: 1
+                                }
+                            }
+
                             // Virtualized Viewport-Only RichText Syntax Overlay
                             Text {
                                 id: highlightOverlay
@@ -4122,6 +4179,7 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                     root.updateHighlightIncremental()
                                     root.currentMatchStart = -1
                                     root.currentMatchEnd = -1
+                                    root.updateFindMatchRects()
                                     if (lineCountChanged) {
                                         root.updateLineVisuals()
                                     } else {
