@@ -13,7 +13,7 @@ MuseScore {
 
     title: "Plugin Creator"
     description: "Live QML editor with syntax-aware code editing, find & replace, external file tracking, runner, detachable floating preview window, multi-breakpoint step-in/over/out debugger/REPL with local scope inspection, console, and Gemini AI assistant for MuseScore 4 plugins."
-    version: "1.14.7"
+    version: "1.14.8"
     pluginType: "dialog"
     thumbnailName: "thumbnail.png"
     requiresScore: false
@@ -68,10 +68,14 @@ MuseScore {
             currentMatchStart = -1
             currentMatchEnd = -1
             findMatchRects = []
+            findStatusText = ""
+            findStatusError = false
         }
     }
     property int currentMatchStart: -1
     property int currentMatchEnd: -1
+    property string findStatusText: ""
+    property bool findStatusError: false
     property bool showAiBar: false
     property bool aiBusy: false
     property string aiTmpOut: ""
@@ -106,7 +110,9 @@ MuseScore {
     // Only intercept shortcuts when Plugin Creator's own window is active
     Keys.onShortcutOverride: function(e) {
         if (!root.pluginWindowActive) return
-        if (e.key === Qt.Key_Escape) {
+        if (e.key === Qt.Key_Escape ||
+            e.key === Qt.Key_PageUp ||
+            e.key === Qt.Key_PageDown) {
             e.accepted = true
         } else if ((e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier) && e.key === Qt.Key_W) {
             e.accepted = true
@@ -1234,6 +1240,26 @@ MuseScore {
         }
     }
 
+    function handlePageMove(direction, extendSelection) {
+        var r = editor.cursorRectangle
+        var pageHeight = Math.max(40, editorScroll.availableHeight - r.height * 2)
+        var targetY = Math.max(editor.topPadding,
+            Math.min(editor.implicitHeight - editor.bottomPadding, r.y + direction * pageHeight))
+        var targetX = Math.max(editor.leftPadding, r.x)
+        var newPos = editor.positionAt(targetX, targetY)
+
+        if (extendSelection) {
+            var anchor = (editor.selectionStart === editor.selectionEnd)
+                ? editor.cursorPosition
+                : (editor.cursorPosition === editor.selectionEnd ? editor.selectionStart : editor.selectionEnd)
+            editor.select(anchor, newPos)
+        } else {
+            editor.cursorPosition = newPos
+        }
+
+        ensureCursorVisibleInViewport()
+    }
+
     function handleElectricCloseBrace() {
         var t = editor.text
         var selStart = editor.selectionStart
@@ -1443,7 +1469,7 @@ MuseScore {
         }
     }
 
-    function updateFindMatchRects(overrideStart, overrideEnd) {
+    function updateFindMatchRects(overrideStart, overrideEnd, highlightAll) {
         var mStart = (overrideStart !== undefined) ? overrideStart : currentMatchStart
         var mEnd = (overrideEnd !== undefined) ? overrideEnd : currentMatchEnd
         var t = editor.text
@@ -1452,21 +1478,39 @@ MuseScore {
             return
         }
 
-        var rects = []
-        var lineStart = mStart
-        while (lineStart < mEnd) {
-            var nl = t.indexOf("\n", lineStart)
-            var segEnd = (nl !== -1 && nl < mEnd) ? nl : mEnd
-            if (segEnd > lineStart) {
-                var r1 = editor.positionToRectangle(lineStart)
-                var r2 = editor.positionToRectangle(segEnd)
-                var w = Math.max(6, r2.x - r1.x)
-                if (r1.height > 0) {
-                    rects.push({ x: r1.x, y: r1.y, width: w, height: r1.height })
-                }
+        var ranges = []
+        if (highlightAll) {
+            var queryLen = mEnd - mStart
+            var query = t.substring(mStart, mEnd)
+            var hay = matchCaseBox.checked ? t : t.toLowerCase()
+            var needle = matchCaseBox.checked ? query : query.toLowerCase()
+            var pos = hay.indexOf(needle, 0)
+            while (pos !== -1 && ranges.length < 200) {
+                ranges.push({ start: pos, end: pos + queryLen })
+                pos = hay.indexOf(needle, pos + Math.max(1, queryLen))
             }
-            if (nl === -1 || nl >= mEnd) break
-            lineStart = nl + 1
+        } else {
+            ranges.push({ start: mStart, end: mEnd })
+        }
+
+        var rects = []
+        for (var i = 0; i < ranges.length; ++i) {
+            var lineStart = ranges[i].start
+            var rangeEnd = ranges[i].end
+            while (lineStart < rangeEnd && lineStart < t.length) {
+                var nl = t.indexOf("\n", lineStart)
+                var segEnd = (nl !== -1 && nl < rangeEnd) ? nl : rangeEnd
+                if (segEnd > lineStart) {
+                    var r1 = editor.positionToRectangle(lineStart)
+                    var r2 = editor.positionToRectangle(segEnd)
+                    var w = Math.max(6, r2.x - r1.x)
+                    if (r1.height > 0) {
+                        rects.push({ x: r1.x, y: r1.y, width: w, height: r1.height })
+                    }
+                }
+                if (nl === -1 || nl >= rangeEnd) break
+                lineStart = nl + 1
+            }
         }
         findMatchRects = rects
     }
@@ -1860,6 +1904,14 @@ MuseScore {
         }
     }
 
+    function saveAsFile() {
+        var defaultPath = currentFilePath
+            ? currentFilePath
+            : (fio.homePath().replace(/\\/g, "/") + "/Documents/MuseScore4/Plugins/new_plugin.qml")
+        saveDialog.folder = defaultPath
+        saveDialog.open()
+    }
+
     function finishExternalSave(ok) {
         if (!pendingSave) return
         var job = pendingSave
@@ -1907,47 +1959,77 @@ MuseScore {
 
     function findNext(backwards, keepBarFocus) {
         var query = findInput.text
-        if (!query) return false
+        if (!query) {
+            findStatusText = ""
+            findStatusError = false
+            currentMatchStart = -1
+            currentMatchEnd = -1
+            updateFindMatchRects()
+            return false
+        }
 
         var text = editor.text
         var hay = matchCaseBox.checked ? text : text.toLowerCase()
         var needle = matchCaseBox.checked ? query : query.toLowerCase()
-        var idx = -1
+
+        // Find all match offsets so we can show "X of N"
+        var matches = []
+        var pos = hay.indexOf(needle, 0)
+        while (pos !== -1) {
+            matches.push(pos)
+            pos = hay.indexOf(needle, pos + Math.max(1, needle.length))
+        }
+
+        if (matches.length === 0) {
+            currentMatchStart = -1
+            currentMatchEnd = -1
+            findStatusText = "0 matches"
+            findStatusError = true
+            updateFindMatchRects()
+            return false
+        }
+
+        var matchIdx = -1
+        var wrapped = false
 
         if (!backwards) {
             var startPos = Math.max(editor.selectionEnd, editor.cursorPosition, currentMatchEnd)
-            idx = hay.indexOf(needle, startPos)
-            if (idx === -1 && startPos > 0) {
-                idx = hay.indexOf(needle, 0)
+            for (var i = 0; i < matches.length; ++i) {
+                if (matches[i] >= startPos) {
+                    matchIdx = i
+                    break
+                }
+            }
+            if (matchIdx === -1) {
+                matchIdx = 0
+                wrapped = matches.length > 1
             }
         } else {
             var anchor = currentMatchStart >= 0 ? currentMatchStart : Math.min(editor.selectionStart, editor.cursorPosition)
-            var searchEnd = anchor - 1
-            if (searchEnd >= 0) {
-                idx = hay.lastIndexOf(needle, searchEnd)
+            for (var j = matches.length - 1; j >= 0; --j) {
+                if (matches[j] < anchor) {
+                    matchIdx = j
+                    break
+                }
             }
-            if (idx === -1) {
-                idx = hay.lastIndexOf(needle)
+            if (matchIdx === -1) {
+                matchIdx = matches.length - 1
+                wrapped = matches.length > 1
             }
         }
 
-        if (idx !== -1) {
-            if (!keepBarFocus) {
-                editor.forceActiveFocus()
-            }
-            editor.select(idx, idx + query.length)
-            scrollEditorToRect(editor.positionToRectangle(idx))
-            currentMatchStart = idx
-            currentMatchEnd = idx + query.length
-            updateFindMatchRects(idx, idx + query.length)
-            return true
-        } else {
-            currentMatchStart = -1
-            currentMatchEnd = -1
-            updateFindMatchRects()
-            logMessage("INFO", "Find: '" + query + "' not found.", "#dcdcaa")
-            return false
+        var idx = matches[matchIdx]
+        if (!keepBarFocus) {
+            editor.forceActiveFocus()
         }
+        editor.select(idx, idx + query.length)
+        scrollEditorToRect(editor.positionToRectangle(idx))
+        currentMatchStart = idx
+        currentMatchEnd = idx + query.length
+        findStatusText = (matchIdx + 1) + " of " + matches.length + (wrapped ? " (wrapped)" : "")
+        findStatusError = false
+        updateFindMatchRects(idx, idx + query.length, true)
+        return true
     }
 
     function replaceCurrentOrNext() {
@@ -3548,6 +3630,11 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                 onClicked: root.saveCurrentFile()
             }
             ToolBtn {
+                text: "Save As..."
+                tip: "Save current plugin to a new file (Ctrl+Shift+S)"
+                onClicked: root.saveAsFile()
+            }
+            ToolBtn {
                 text: "Find / Replace"
                 tip: "Find & Replace text in editor (Ctrl+F / Ctrl+H)"
                 onClicked: root.toggleFind(false, false)
@@ -3854,6 +3941,10 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                 e.accepted = true
                             }
                         }
+                        onTextEdited: {
+                            root.findStatusText = ""
+                            root.findStatusError = false
+                        }
                     }
                     ToolBtn {
                         text: "Next"
@@ -3870,6 +3961,13 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                         text: "Match case"
                         checked: false
                         onClicked: checked = !checked
+                    }
+                    MU.StyledTextLabel {
+                        text: root.findStatusText
+                        font.pixelSize: 11
+                        color: root.findStatusError ? "#c93b3b" : ui.theme.fontPrimaryColor
+                        opacity: root.findStatusError ? 1.0 : 0.72
+                        visible: root.findStatusText.length > 0
                     }
                     Item { Layout.fillWidth: true }
                     ToolBtn {
@@ -4155,7 +4253,7 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                 font.family: "monospace"
                                 font.pixelSize: 13
                                 color: "transparent"
-                                selectionColor: "#6699ccff"
+                                selectionColor: "#9999ccff"
                                 selectedTextColor: "#000000"
                                 selectByMouse: true
                                 wrapMode: TextEdit.NoWrap
@@ -4216,7 +4314,9 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                     if (!root.pluginWindowActive) return
                                     if (event.key === Qt.Key_Escape ||
                                         event.key === Qt.Key_Tab ||
-                                        event.key === Qt.Key_Backtab) {
+                                        event.key === Qt.Key_Backtab ||
+                                        event.key === Qt.PageUp ||
+                                        event.key === Qt.PageDown) {
                                         event.accepted = true
                                     } else if ((event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_W) {
                                         event.accepted = true
@@ -4248,7 +4348,11 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                         root.runCode()
                                         event.accepted = true
                                     } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_S) {
-                                        root.saveCurrentFile()
+                                        if (event.modifiers & Qt.ShiftModifier) {
+                                            root.saveAsFile()
+                                        } else {
+                                            root.saveCurrentFile()
+                                        }
                                         event.accepted = true
                                     } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_O) {
                                         root.openPluginFile()
@@ -4281,6 +4385,12 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                         event.accepted = true
                                     } else if (event.key === Qt.Key_Backtab) {
                                         if (!editor.readOnly) root.handleEditorTab(true)
+                                        event.accepted = true
+                                    } else if (event.key === Qt.Key_PageUp) {
+                                        root.handlePageMove(-1, event.modifiers & Qt.ShiftModifier)
+                                        event.accepted = true
+                                    } else if (event.key === Qt.Key_PageDown) {
+                                        root.handlePageMove(1, event.modifiers & Qt.ShiftModifier)
                                         event.accepted = true
                                     } else if (!editor.readOnly && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                                                && !(event.modifiers & Qt.ControlModifier)) {
