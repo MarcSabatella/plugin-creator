@@ -122,6 +122,9 @@ MuseScore {
             e.accepted = true
         } else if (root.isStepping && (e.key === Qt.Key_F10 || e.key === Qt.Key_F11)) {
             e.accepted = true
+        } else if ((e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier) &&
+                   (e.key === Qt.Key_W || e.key === Qt.Key_P)) {
+            e.accepted = true
         }
     }
 
@@ -164,6 +167,9 @@ MuseScore {
             } else {
                 root.stepInto()
             }
+            e.accepted = true
+        } else if ((e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier) && e.key === Qt.Key_P) {
+            root.toggleParkWindow()
             e.accepted = true
         }
     }
@@ -3612,7 +3618,9 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
             ToolBtn {
                 id: parkBtn
                 text: root.isParkedSide ? "|←" : "→|"
-                tip: root.isParkedSide ? "Slide Plugin Creator back into view" : "Slide window to right edge to inspect score"
+                tip: root.isParkedSide
+                     ? "Slide Plugin Creator back into view (or click anywhere on strip)"
+                     : "Slide window to right edge to inspect score (Ctrl+Shift+P)"
                 accent: root.isParkedSide
                 onClicked: root.toggleParkWindow()
             }
@@ -4333,6 +4341,9 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                     } else if (event.key === Qt.Key_F3 || event.key === Qt.Key_F9 ||
                                                (root.isStepping && (event.key === Qt.Key_F10 || event.key === Qt.Key_F11))) {
                                         event.accepted = true
+                                    } else if ((event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier) &&
+                                               (event.key === Qt.Key_W || event.key === Qt.Key_P)) {
+                                        event.accepted = true
                                     }
                                 }
 
@@ -4424,6 +4435,9 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                         } else if (ch === "'") {
                                             if (root.handleAutoPair("'", "'")) event.accepted = true
                                         }
+                                    } else if ((event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_P) {
+                                        root.toggleParkWindow()
+                                        event.accepted = true
                                     }
                                 }
                             }
