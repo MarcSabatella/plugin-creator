@@ -2078,7 +2078,8 @@ MuseScore {
         }
 
         if (positions.length === 0) {
-            logMessage("INFO", "Replace All: '" + query + "' not found.", "#dcdcaa")
+            findStatusText = "0 matches"
+            findStatusError = true
             return
         }
 
@@ -2108,7 +2109,8 @@ MuseScore {
             updateVisibleHighlightSlice()
         })
 
-        logMessage("INFO", "Replaced " + positions.length + " occurrence" + (positions.length === 1 ? "" : "s") + ".", "#b5cea8")
+        findStatusText = "Replaced " + positions.length + (positions.length === 1 ? " match" : " matches")
+        findStatusError = false
     }
 
     function scrollEditorToRect(r) {
@@ -4217,8 +4219,8 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                     width: modelData.width + 2
                                     height: modelData.height
                                     radius: 2
-                                    color: "#f7d098"
-                                    border.color: "#c99a5b"
+                                    color: "#f8f8dd"
+                                    border.color: "#ccccbb"
                                     border.width: 1
                                 }
                             }
