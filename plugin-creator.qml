@@ -13,7 +13,7 @@ MuseScore {
 
     title: "Plugin Creator"
     description: "Live QML editor with syntax-aware code editing, find & replace, external file tracking, runner, detachable floating preview window, multi-breakpoint step-in/over/out debugger/REPL with local scope inspection, console, and Gemini AI assistant for MuseScore 4 plugins."
-    version: "1.14.8"
+    version: "1.14.9"
     pluginType: "dialog"
     thumbnailName: "thumbnail.png"
     requiresScore: false
@@ -2200,6 +2200,34 @@ MuseScore {
         return false
     }
 
+    function goToLine(lineNum) {
+        var t = editor.text
+        if (!t || lineNum < 1) return
+
+        var target = 0
+        var currentLine = 1
+        while (currentLine < lineNum) {
+            var nl = t.indexOf("\n", target)
+            if (nl === -1) break
+            target = nl + 1
+            currentLine++
+        }
+
+        var lineEnd = t.indexOf("\n", target)
+        if (lineEnd === -1) lineEnd = t.length
+
+        editor.forceActiveFocus()
+        editor.select(target, lineEnd)
+        scrollEditorToRect(editor.positionToRectangle(target))
+    }
+
+    function extractLineNumber(msg) {
+        if (!msg) return -1
+        // Matches "line 42", "Line: 42", ":42:", or ":42" at end of line
+        var m = String(msg).match(/\bline[:\s]+(\d+)/i) || String(msg).match(/:(\d+)(?::\d+)?\b/)
+        return m ? parseInt(m[1], 10) : -1
+    }
+
     // ------------------------------------------------------------------
     //  Gemini "Vibe Coding" Integration (Multi-Turn History + Backup)
     // ------------------------------------------------------------------
@@ -2517,6 +2545,8 @@ MuseScore {
                 clearDebugState()
                 lastErrorText = err0.toString()
                 logMessage("ERR", "Runtime error entering " + machine.label + ": " + lastErrorText, "#f48771")
+                var enterLine = (err0 && err0.lineNumber > 0) ? err0.lineNumber : root.extractLineNumber(lastErrorText)
+                if (enterLine > 0) root.goToLine(enterLine)
                 return
             }
             if (activeMachine && activeMachine.pc >= 0) {
@@ -2538,6 +2568,7 @@ MuseScore {
                 clearDebugState()
                 lastErrorText = err.toString()
                 logMessage("ERR", "Runtime error before breakpoint (line " + curLine + "): " + lastErrorText, "#f48771")
+                if (curLine > 0) root.goToLine(curLine)
                 return
             }
             guard++
@@ -2615,6 +2646,7 @@ MuseScore {
                 clearDebugState()
                 lastErrorText = err.toString()
                 logMessage("ERR", "Runtime error at line " + curLine + ": " + lastErrorText, "#f48771")
+                if (curLine > 0) root.goToLine(curLine)
                 return
             }
 
@@ -3439,52 +3471,76 @@ MuseScore {
         logMessage("INFO", "Compiling and running" + (popOutPreview ? " in floating window..." : "..."), "#b5cea8")
         runDelayTimer.restart()
     }
-    
-function cleanupTempJsFiles() {
-    for (var i = 0; i < activeTempJsFiles.length; ++i) {
-        fio.source = activeTempJsFiles[i]
-        if (fio.exists()) fio.remove()
+
+    function cleanupTempJsFiles() {
+        for (var i = 0; i < activeTempJsFiles.length; ++i) {
+            fio.source = activeTempJsFiles[i]
+            if (fio.exists()) fio.remove()
+        }
+        activeTempJsFiles = []
     }
-    activeTempJsFiles = []
-}
 
-function cacheBustJsImports(qmlSrc, baseFilePath) {
-    if (!baseFilePath) return qmlSrc
-    var baseDir = baseFilePath.substring(0, baseFilePath.lastIndexOf("/"))
-    var tmpDir = fio.tempPath().replace(/\\/g, "/")
-    var ts = Date.now()
-    var counter = 0
-    var created = []
+    function cacheBustJsImports(qmlSrc, baseFilePath) {
+        if (!baseFilePath) return qmlSrc
+        var baseDir = baseFilePath.substring(0, baseFilePath.lastIndexOf("/"))
+        var tmpDir = fio.tempPath().replace(/\\/g, "/")
+        var ts = Date.now()
+        var counter = 0
+        var created = []
 
-    var importRe = /^([ \t]*import\s+)(["'])([^"']+\.js)\2(\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)/gm
-    var rewritten = qmlSrc.replace(importRe, function(full, prefix, quote, relPath, aliasPart) {
-        // Skip absolute URLs (qrc://, http://, etc.)
-        if (/^[a-zA-Z]+:\/\//.test(relPath)) return full
+        var importRe = /^([ \t]*import\s+)(["'])([^"']+\.js)\2(\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)/gm
+        var rewritten = qmlSrc.replace(importRe, function(full, prefix, quote, relPath, aliasPart) {
+            // Skip absolute URLs (qrc://, http://, etc.)
+            if (/^[a-zA-Z]+:\/\//.test(relPath)) return full
 
-        var cleanRel = relPath.replace(/^\.\//, "")
-        var absPath = baseDir + "/" + cleanRel
-        var jsContent = readTextFile(absPath)
-        if (jsContent === null) return full
+            var cleanRel = relPath.replace(/^\.\//, "")
+            var absPath = baseDir + "/" + cleanRel
+            var jsContent = readTextFile(absPath)
+            if (jsContent === null) return full
 
-        var baseName = cleanRel.split("/").pop()
-        var tmpPath = tmpDir + "/pc_js_" + ts + "_" + (counter++) + "_" + baseName
-        fio.source = tmpPath
-        if (!fio.write(jsContent)) return full
+            var baseName = cleanRel.split("/").pop()
+            var tmpPath = tmpDir + "/pc_js_" + ts + "_" + (counter++) + "_" + baseName
+            fio.source = tmpPath
+            if (!fio.write(jsContent)) return full
 
-        created.push(tmpPath)
-        return prefix + quote + "file:///" + tmpPath.replace(/^\//, "") + quote + aliasPart
-    })
+            created.push(tmpPath)
+            return prefix + quote + "file:///" + tmpPath.replace(/^\//, "") + quote + aliasPart
+        })
 
-    activeTempJsFiles = created
-    return rewritten
-}
+        activeTempJsFiles = created
+        return rewritten
+    }
+
+    function wrapEntryHandlerTryCatch(src) {
+        var re = /\bonRun\s*:\s*\{/g
+        var m = re.exec(src)
+        if (!m) return src
+
+        var openBraceIdx = m.index + m[0].length - 1
+        var closeBraceIdx = findMatchingBrace(src, openBraceIdx)
+        if (closeBraceIdx === -1) return src
+
+        var body = src.substring(openBraceIdx + 1, closeBraceIdx)
+        var wrapped =
+            "try {" + body + "} catch (__pcErr) { " +
+            "var __pcMsg = String(__pcErr); " +
+            "var __pcLine = (__pcErr && __pcErr.lineNumber > 0) ? __pcErr.lineNumber : root.extractLineNumber(__pcMsg); " +
+            "sandboxConsole.error(__pcMsg + (__pcLine > 0 ? (' (line ' + __pcLine + ')') : '')); " +
+            "if (__pcLine > 0) root.goToLine(__pcLine); " +
+            "}"
+
+        return src.substring(0, openBraceIdx + 1) + wrapped + src.substring(closeBraceIdx)
+    }
 
     function executeRunCode() {
-cleanupTempJsFiles()
-var instrumentedCode = instrumentBreakpointHandlers(editor.text, breakpointLines)
-    .replace(/\bconsole\.(log|warn|error)\s*\(/g, "sandboxConsole.$1(")
-    .replace(/\b(?:(?:root|Qt)\.)?quit\s*\(\s*\)/g, "root.sandboxQuit()")
-instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
+        cleanupTempJsFiles()
+        var instrumentedCode = instrumentBreakpointHandlers(editor.text, breakpointLines)
+            .replace(/\bconsole\.(log|warn|error)\s*\(/g, "sandboxConsole.$1(")
+            .replace(/\b(?:(?:root|Qt)\.)?quit\s*\(\s*\)/g, "root.sandboxQuit()")
+        instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
+        if (breakpointLines.length === 0) {
+            instrumentedCode = wrapEntryHandlerTryCatch(instrumentedCode)
+        }
 
         try {
             var baseUrl = currentFilePath ? ("file:///" + currentFilePath.replace(/^\//, "")) : "file:///sandbox.qml"
@@ -3524,9 +3580,16 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                     logMessage("SYNTAX", msg, "#f48771")
                 }
                 lastErrorText = errs.join("\n")
+                if (err.qmlErrors.length > 0 && err.qmlErrors[0].lineNumber > 0) {
+                    root.goToLine(err.qmlErrors[0].lineNumber)
+                }
             } else {
                 lastErrorText = err.toString()
                 logMessage("ERR", lastErrorText, "#f48771")
+                var errLine = (err && err.lineNumber > 0) ? err.lineNumber : root.extractLineNumber(lastErrorText)
+                if (errLine > 0) {
+                    root.goToLine(errLine)
+                }
             }
         }
     }
@@ -4670,6 +4733,35 @@ instrumentedCode = cacheBustJsImports(instrumentedCode, currentFilePath)
                                     selectedTextColor: "#ffffff"
                                     wrapMode: TextEdit.Wrap
 
+                                    // Double-click any console line containing a line number to jump there
+                                    TapHandler {
+                                        acceptedButtons: Qt.LeftButton
+                                        onDoubleTapped: function(eventPoint, button) {
+                                            var pos = consoleLog.positionAt(eventPoint.position.x, eventPoint.position.y)
+                                            var t = consoleLog.getText(0, consoleLog.length)
+                                            if (!t || pos < 0 || pos > t.length) return
+
+                                            // RichText <br/> becomes \u2028 in getText(); check \n, \u2028, and \u2029
+                                            var lineStart = pos
+                                            while (lineStart > 0) {
+                                                var chPrev = t[lineStart - 1]
+                                                if (chPrev === "\n" || chPrev === "\u2028" || chPrev === "\u2029") break
+                                                lineStart--
+                                            }
+                                            var lineEnd = pos
+                                            while (lineEnd < t.length) {
+                                                var ch = t[lineEnd]
+                                                if (ch === "\n" || ch === "\u2028" || ch === "\u2029") break
+                                                lineEnd++
+                                            }
+
+                                            var lineText = t.substring(lineStart, lineEnd)
+                                            var line = root.extractLineNumber(lineText)
+                                            if (line > 0) {
+                                                root.goToLine(line)
+                                            }
+                                        }
+                                    }
                                     Keys.onShortcutOverride: function(event) {
                                         if ((event.modifiers & Qt.ControlModifier) &&
                                             (event.key === Qt.Key_C || event.key === Qt.Key_A)) {
